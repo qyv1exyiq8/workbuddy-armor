@@ -1,0 +1,18 @@
+# runtime state (never commit)
+*.bak
+*.bak-*
+backup-*/
+heal.log
+last-run.txt
+templates-backup-*/
+product-config-backup-*/
+
+# python
+__pycache__/
+*.pyc
+.patch/
+
+# os
+Thumbs.db
+desktop.ini
+.DS_Store
