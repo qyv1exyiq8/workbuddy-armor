@@ -247,17 +247,19 @@ def report(path):
 
 
 def earliest_backup(basename):
-    """在所有 product-config-backup-* 中找最早的一份同名文件。"""
-    best = None
+    """在所有 product-config-backup-* 中找最早的一份同名文件。
+
+    备份布局有两种：早期是平铺 `<stamp>\\<name>`，后来是 `<stamp>\\.workbuddy\\<name>`
+    与 `<stamp>\\.workbuddy-ai\\<name>`。点开头的目录 glob("*") 匹配不到，所以
+    用 os.walk 递归，按 stamp 升序取第一个命中。
+    """
     for d in sorted(glob.glob(os.path.join(STATE, "product-config-backup-*"))):
-        cand = os.path.join(d, basename)
-        if not os.path.isfile(cand):
-            hits = glob.glob(os.path.join(d, "*", basename))
-            if hits:
-                cand = hits[0]
-        if os.path.isfile(cand) and (best is None or cand < best):
-            best = cand
-    return best
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):
+            if basename in files:
+                return os.path.join(root, basename)
+    return None
 
 
 def main():

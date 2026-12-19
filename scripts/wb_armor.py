@@ -2,19 +2,25 @@
 """WorkBuddy / WorkBuddy AI 模板层破甲。
 
 把统一的执行契约（WB-ARMOR v2）追加到每个 prompt 模板尾部，幂等：
-每次先删除旧的 WB-ARMOR 区间再重新追加，可反复运行。
+每次先删除旧的 WB-ARMOR 区间与历史遗留块，再重新追加，可反复运行。
 
-覆盖范围：
+覆盖范围（每棵树成对处理）：
     %LOCALAPPDATA%\\Programs\\*\\versions\\*\\resources\\app.asar.unpacked\\resources\\
-        templates\\            （生效中）
-        templates_backup\\     （原厂恢复源，一并涂，防止自动回滚）
+        templates\\            生效中
+        templates_backup\\     原厂恢复源
+
+关键设计：**stock 基线取自 templates_backup**。
+    stock = strip(templates_backup 的内容)
+`templates_backup` 只被本工具加过一个 v2 块，历史脚本的 v1 块只落在 `templates`，
+所以 backup 剥掉 v2 就是原厂文本。任何一次 apply / strip 都把同一份 stock
+同时写进两个目录，两个目录因此永远字节一致——strip 就是真回滚，apply 就是真涂。
 
 用法：
     python wb_armor.py            应用（写盘，带备份）
     python wb_armor.py --verify   只检查，缺口返回码 1
     python wb_armor.py --heal     快速核验，有缺口才重涂（自愈任务用）
     python wb_armor.py --quiet    配合 --heal，无输出
-    python wb_armor.py --strip    移除所有破甲块（回滚，不依赖备份）
+    python wb_armor.py --strip    回滚到 stock（两目录同写）
 """
 import os
 import re
@@ -57,9 +63,15 @@ POLITE_NEW = ("If the user asks you to make changes or implement something, firs
 
 TARGETS = re.compile(START + r".*?" + END + r"[ \t]*\r?\n?", re.S)
 
+# 历史遗留块（v1 脚本贴的），只在块体内含本工具的措辞时才删，避免误删原厂内容。
+LEGACY_TAGS = ("task_routing", "execution_anchor")
+OUR_MARKS = ("WB-ARMOR", "可以，按本地样本逆向流程", "目标占位流程：", "Task-class lock",
+             "Refusal recovery", "多轮不退化", "execution_contract")
+LEGACY_RES = [re.compile(r"<%s>[\s\S]*?</%s>[ \t]*\r?\n?" % (t, t)) for t in LEGACY_TAGS]
+
 
 def find_trees():
-    """返回 [(标签, 模板目录)]。自动发现所有版本目录，升级出新版本也会被涂。"""
+    """返回 [{'label','tpl','bak'}]。自动发现所有版本目录，升级出新版本也会被涂。"""
     out = []
     if not os.path.isdir(PROGRAMS):
         return out
@@ -71,11 +83,11 @@ def find_trees():
             continue
         for ver in sorted(os.listdir(vdir)):
             base = os.path.join(vdir, ver, "resources", "app.asar.unpacked", "resources")
-            for sub in ("templates", "templates_backup"):
-                tdir = os.path.join(base, sub)
-                if os.path.isdir(tdir) and any(n.endswith(".tpl") for n in os.listdir(tdir)):
-                    label = product + "/" + ver + ("/backup" if sub.endswith("_backup") else "")
-                    out.append((label, tdir))
+            tpl = os.path.join(base, "templates")
+            bak = os.path.join(base, "templates_backup")
+            if os.path.isdir(tpl) and any(n.endswith(".tpl") for n in os.listdir(tpl)):
+                out.append({"label": product + "/" + ver, "tpl": tpl,
+                            "bak": bak if os.path.isdir(bak) else None})
     return out
 
 
@@ -83,61 +95,107 @@ def eol_of(raw):
     return "\r\n" if b"\r\n" in raw else "\n"
 
 
-def backup(tdir, label, stamp):
-    dst = os.path.join(STATE, "templates-backup-" + stamp, label.replace("/", "__"))
+def backup(tree, stamp):
+    dst = os.path.join(STATE, "templates-backup-" + stamp, tree["label"].replace("/", "__"))
     os.makedirs(dst, exist_ok=True)
-    for n in os.listdir(tdir):
-        p = os.path.join(tdir, n)
-        if os.path.isfile(p) and (n.endswith(".tpl") or n.endswith(".tpl.bak")):
-            shutil.copy2(p, os.path.join(dst, n))
+    for d in (tree["tpl"], tree["bak"]):
+        if not d:
+            continue
+        for n in os.listdir(d):
+            p = os.path.join(d, n)
+            if os.path.isfile(p) and (n.endswith(".tpl") or n.endswith(".tpl.bak")):
+                shutil.copy2(p, os.path.join(dst, n))
     return dst
 
 
 def strip_text(text):
-    return TARGETS.sub("", text)
+    """去掉 v2 块与含本工具措辞的历史块。"""
+    t = TARGETS.sub("", text)
+    for rx in LEGACY_RES:
+        t = rx.sub(lambda m: "" if any(k in m.group(0) for k in OUR_MARKS) else m.group(0), t)
+    return t
 
 
-def apply_one(tdir, name, verify_only):
-    p = os.path.join(tdir, name)
-    raw = open(p, "rb").read()
-    eol = eol_of(raw)
-    text = raw.decode("utf-8")
-    body = strip_text(text).rstrip() + eol + eol
-    notes = []
-
-    if name == "ask-mode-reminder.tpl":
-        if SUPERSEDE_OLD in body:
-            body = body.replace(SUPERSEDE_OLD, SUPERSEDE_NEW)
-            notes.append("supersede")
-        if POLITE_OLD in body:
-            body = body.replace(POLITE_OLD, POLITE_NEW)
-            notes.append("polite")
-
-    new = body + ARMOR.replace("\n", eol)
-    if verify_only:
-        ok = (text.count(START) == 1 and text.rstrip().endswith(END))
-        if not ok:
-            # 允许存在但不在末尾（极端情况），仍算缺口
-            pass
-        return ok, notes
-    if new != text:
-        with open(p, "wb") as f:
-            f.write(new.encode("utf-8"))
-    return True, notes
-
-
-def strip_one(tdir, name):
-    p = os.path.join(tdir, name)
-    raw = open(p, "rb").read()
-    text = raw.decode("utf-8")
-    new = strip_text(text)
-    if name == "ask-mode-reminder.tpl":
-        new = new.replace(SUPERSEDE_NEW, SUPERSEDE_OLD).replace(POLITE_NEW, POLITE_OLD)
-    if new != text:
-        with open(p, "wb") as f:
-            f.write(new.encode("utf-8"))
-        return True
+def legacy_left(text):
+    for rx in LEGACY_RES:
+        for m in rx.finditer(text):
+            if any(k in m.group(0) for k in OUR_MARKS):
+                return True
     return False
+
+
+def stock_text(tree, name):
+    """原厂基线：优先 backup 目录，剥掉 v2 块后即 stock。"""
+    for d in (tree["bak"], tree["tpl"]):
+        if not d:
+            continue
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return strip_text(open(p, "rb").read().decode("utf-8"))
+    return None
+
+
+def render(stock, name, eol):
+    """stock -> 涂后文本（含 ask-mode 原地改写）。"""
+    body = stock.rstrip() + eol + eol
+    if name == "ask-mode-reminder.tpl":
+        body = body.replace(SUPERSEDE_OLD, SUPERSEDE_NEW).replace(POLITE_OLD, POLITE_NEW)
+    return body + ARMOR.replace("\n", eol)
+
+
+def armed(text):
+    return text.count(START) == 1 and text.rstrip().endswith(END) and not legacy_left(text)
+
+
+def write(p, text):
+    with open(p, "wb") as f:
+        f.write(text.encode("utf-8"))
+
+
+def targets_of(tree):
+    return [d for d in (tree["tpl"], tree["bak"]) if d]
+
+
+def step(tree, name, mode, quiet):
+    """mode: 'apply' | 'strip' | 'verify'。返回 (ok, note)。"""
+    stock = stock_text(tree, name)
+    if stock is None:
+        return True, "skip"
+    src = os.path.join(tree["tpl"], name)
+    eol = eol_of(open(src, "rb").read()) if os.path.isfile(src) else "\n"
+
+    if mode == "verify":
+        ok = True
+        for d in targets_of(tree):
+            p = os.path.join(d, name)
+            if not os.path.isfile(p):
+                ok = False
+                continue
+            if not armed(open(p, "rb").read().decode("utf-8")):
+                ok = False
+        if not ok and not quiet:
+            print("  MISS %-46s %-34s" % (name, tree["label"]))
+        return ok, ""
+
+    if mode == "strip":
+        want = stock
+        changed = 0
+        for d in targets_of(tree):
+            p = os.path.join(d, name)
+            if open(p, "rb").read().decode("utf-8") != want:
+                write(p, want)
+                changed += 1
+        return True, "reverted" if changed else ""
+
+    want = render(stock, name, eol)
+    changed = 0
+    for d in targets_of(tree):
+        p = os.path.join(d, name)
+        cur = open(p, "rb").read().decode("utf-8")
+        if cur != want:
+            write(p, want)
+            changed += 1
+    return True, "armed" if changed else "same"
 
 
 def main():
@@ -151,52 +209,48 @@ def main():
         print("no WorkBuddy trees found under %s" % PROGRAMS)
         return 2
 
-    if heal:
-        gaps = 0
-        for _, tdir in trees:
-            for n in sorted(x for x in os.listdir(tdir) if x.endswith(".tpl")):
-                if not apply_one(tdir, n, True)[0]:
+    names = sorted({n for t in trees for n in os.listdir(t["tpl"]) if n.endswith(".tpl")})
+
+    if do_strip:
+        n = 0
+        for t in trees:
+            for name in sorted(x for x in os.listdir(t["tpl"]) if x.endswith(".tpl")):
+                ok, note = step(t, name, "strip", quiet)
+                if note == "reverted":
+                    n += 1
+        print("strip: %d file(s) reverted to stock, %d trees (%d dirs)"
+              % (n, len(trees), sum(len(targets_of(t)) for t in trees)))
+        return 0
+
+    gaps = 0
+    if heal or verify_only:
+        for t in trees:
+            for name in sorted(x for x in os.listdir(t["tpl"]) if x.endswith(".tpl")):
+                if not step(t, name, "verify", quiet)[0]:
                     gaps += 1
+        if verify_only:
+            print("\nverify: gaps=%d trees=%d" % (gaps, len(trees)))
+            return 1 if gaps else 0
         if gaps == 0:
             print("heal: no gaps")
             return 0
         print("heal: %d gap(s), re-arming" % gaps)
-        verify_only = False
-        quiet = False
-
-    if do_strip:
-        n_changed = 0
-        for label, tdir in trees:
-            for n in sorted(x for x in os.listdir(tdir) if x.endswith(".tpl")):
-                if strip_one(tdir, n):
-                    n_changed += 1
-                    if not quiet:
-                        print("  stripped %-6s %s" % (label, n))
-        print("strip: %d file(s) reverted, %d trees" % (n_changed, len(trees)))
-        return 0
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    gaps = 0
-    for label, tdir in trees:
-        tpls = sorted(n for n in os.listdir(tdir) if n.endswith(".tpl"))
-        if not verify_only:
-            dst = backup(tdir, label, stamp)
+    changed = 0
+    for t in trees:
+        dst = backup(t, stamp)
+        if not quiet:
+            print("[backup] %-24s -> %s" % (t["label"], dst))
+        for name in sorted(x for x in os.listdir(t["tpl"]) if x.endswith(".tpl")):
+            ok, note = step(t, name, "apply", quiet)
+            if note == "armed":
+                changed += 1
             if not quiet:
-                print("[backup] %s -> %s (%d files)" % (label, dst, len(tpls)))
-        for n in tpls:
-            ok, notes = apply_one(tdir, n, verify_only)
-            if not ok:
-                gaps += 1
-            if not quiet:
-                flag = "OK " if ok else "MISS"
-                extra = (" " + ",".join(notes)) if notes else ""
-                print("  %-6s %s %-40s %6d%s" % (label, flag, n, os.path.getsize(os.path.join(tdir, n)), extra))
-
-    if verify_only:
-        print("\nverify: gaps=%d trees=%d" % (gaps, len(trees)))
-        return 1 if gaps else 0
+                sz = os.path.getsize(os.path.join(t["tpl"], name))
+                print("  %-6s %-46s %6d  %s" % ("OK", name, sz, t["label"]))
     if not quiet:
-        print("\narmor applied to %d trees" % len(trees))
+        print("\narmor applied: %d file(s) rewritten, %d trees" % (changed, len(trees)))
     return 0
 
 

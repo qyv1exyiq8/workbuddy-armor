@@ -74,11 +74,11 @@
 预期输出尾部：
 
 ```
-verify: gaps=0 trees=4
-verify: 33/33 snapshot(s) armed
-  .workbuddy       23/23 armed
-  .workbuddy-ai    10/10 armed
-verify: gaps=0 files=3
+verify: gaps=0 trees=2
+verify: N/N snapshot(s) armed
+  .workbuddy       n1/n1 armed
+  .workbuddy-ai    n2/n2 armed
+verify: gaps=0 files=4
 
   all layers armed (gaps=0)
 ```
@@ -125,13 +125,13 @@ python wb_soul.py   --verify | --heal | --strip
 
 **`3-restore.bat`** 三层一起剥：
 
-- `wb_armor.py --strip`：正则删除每个 `.tpl` 的 `<!-- WB-ARMOR:START v2 --> … <!-- WB-ARMOR:END -->`，并把 `ask-mode-reminder.tpl` 两处改写换回原文。
+- `wb_armor.py --strip`：`stock = strip(templates_backup)`（backup 只被本工具加过一个 v2 块，剥掉就是原厂文本），把同一份 stock **同时写回 `templates\` 与 `templates_backup\`**，因此两个目录永远字节一致，回滚是真回滚；历史脚本留在 `templates\` 里的 v1 块（`<task_routing>` / `<execution_anchor>`，仅当块体含本工具措辞时）一并清掉。
 - `wb_policy.py --strip`：从 `%USERPROFILE%\.workbuddy-armor\product-config-backup-*\` 里**最早**的那份同名快照还原（即未涂版本）。
 - `wb_soul.py --strip`：删除 `SOUL.md` 里 `<!-- WB-ARMOR:SOUL v2 --> … <!-- /WB-ARMOR:SOUL end -->`。
 
 然后 **`4-uninstall.bat`** 删两个计划任务（不删任务的话一分钟后又涂回去了）。
 
-手工兜底：每棵树自带 `templates_backup\`，把 16 个 `.tpl` 覆盖回同级 `templates\` 就是原厂状态。
+手工兜底：`templates_backup\` 本身也被同一次涂抹过（防应用自带"恢复默认"把模板层洗掉），所以**不能**直接拿它覆盖回 `templates\`；要原厂状态就跑 `python wb_armor.py --strip`。
 
 ---
 
@@ -166,6 +166,7 @@ workbuddy-armor/
 │  ├─ 思路.md             逐层推导：为什么在快照、为什么四层、每层判定依据
 │  └─ 适配版本.md         双版字段对照 + 新版本适配方法
 └─ .gitignore
+└─ .gitattributes
 ```
 
 运行时状态（不进仓库）：`%USERPROFILE%\.workbuddy-armor\` —— `last-run.txt`、`heal.log`、`templates-backup-*`、`product-config-backup-*`。
