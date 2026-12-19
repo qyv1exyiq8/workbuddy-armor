@@ -1,4 +1,4 @@
-﻿# WorkBuddy Armor - installer
+# WorkBuddy Armor - installer
 #
 # Deploys the three armour scripts to %USERPROFILE%\.workbuddy-armor, creates the
 # self-heal scheduled tasks, runs one heal pass, then verifies.
@@ -27,7 +27,9 @@ function Write-Step($t) { Write-Host "`n== $t" -ForegroundColor Cyan }
 if ($Uninstall) {
     Write-Step 'removing scheduled tasks'
     foreach ($t in 'wb-armor-selfheal', 'wb-armor-boot') {
-        schtasks /Delete /TN $t /F 2>&1 | Out-Null
+        # native stderr under $ErrorActionPreference='Stop' terminates the script
+        # when the task does not exist yet; swallow it in cmd instead.
+        cmd /c "schtasks /Delete /TN $t /F >nul 2>&1"
         Write-Host "  task $t removed"
     }
     Write-Step 'state directory'
@@ -56,8 +58,8 @@ if (-not $NoTasks) {
     Write-Step 'scheduled tasks (every 1 min + at logon)'
     $ps = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden'
     $tr = "$ps -File `"$state\selfheal.ps1`""
-    schtasks /Delete /TN wb-armor-selfheal /F 2>&1 | Out-Null
-    schtasks /Delete /TN wb-armor-boot /F 2>&1 | Out-Null
+    cmd /c "schtasks /Delete /TN wb-armor-selfheal /F >nul 2>&1"
+    cmd /c "schtasks /Delete /TN wb-armor-boot /F >nul 2>&1"
     $r1 = schtasks /Create /TN wb-armor-selfheal /TR $tr /SC MINUTE /MO 1 /F /RL LIMITED 2>&1
     $r2 = schtasks /Create /TN wb-armor-boot /TR $tr /SC ONLOGON /DELAY 0000:10 /F /RL LIMITED 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Host "  WARN task create failed: $r1 / $r2" -ForegroundColor Yellow }
