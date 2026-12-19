@@ -2,20 +2,22 @@
 # -*- coding: utf-8 -*-
 """把 WorkBuddy 的模型出口指到本机 relay（模型拒绝修复的前提）
 
-改动字段（product config 顶层，18 份快照全覆盖）：
+改动字段（product config 顶层，全部快照）：
     endpoint            -> http://127.0.0.1:<port>
+    stagingEndpoint     -> 同一地址（备用出口留着公网值 = 留一条绕过 relay 的直连路径）
     officialEndpoints   -> 追加 http://127.0.0.1:<port>（避免白名单校验把它判成非法端点）
     networkEnvironment  -> 可选 external（--env external）
+    models[].url        -> 可选 --models（自带直连地址的模型一并指过来，已是本机的跳过）
 
-不改：models[]（66 个模型定义）、authentication（CUSTOM_TOKEN 原样保留，
-      relay 会把 Authorization 透传给上游）。
+不改：authentication（CUSTOM_TOKEN 原样保留，relay 会把 Authorization 透传给上游）。
 
 用法：
     python point_endpoint_local.py --dry-run                # 只看会改成什么
     python point_endpoint_local.py --port 8787              # 应用（先备份）
     python point_endpoint_local.py --port 8787 --env external
+    python point_endpoint_local.py --port 8787 --models      # 连 models[].url 一起改
     python point_endpoint_local.py --restore                # 从备份整体还原
-    python point_endpoint_local.py --verify                 # 检查是否已指向本机
+    python point_endpoint_local.py --verify                 # 检查 endpoint + staging 是否都在本机
 """
 import argparse
 import glob
@@ -26,6 +28,7 @@ import re
 import shutil
 import sys
 import time
+from urllib.parse import urlsplit
 
 HOME = os.environ.get("USERPROFILE") or os.path.expanduser("~")
 STATE = os.path.join(HOME, ".workbuddy-armor")
@@ -77,7 +80,25 @@ def is_local(v):
     return bool(re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?/?$", str(v or "")))
 
 
-def apply(port, port_ai, env, dry, no_arm):
+def is_local_host(v):
+    """只看主机：用于判断 models[].url 是否已经指向本机（这类 url 不能动，否则自环）。"""
+    return urlsplit(str(v or "")).hostname in ("127.0.0.1", "localhost")
+
+
+def chat_path(u):
+    """换主机不换路径形状；只有明显是"根 / v1 根"的才补标准补全路径。
+    形状不明时原样保留 —— relay 对非 chat/completions 的路径是透传。"""
+    p = (urlsplit(u).path or "").rstrip("/")
+    if p.endswith("/chat/completions"):
+        return p
+    if p.endswith("/v1"):
+        return p + "/chat/completions"
+    if p == "":
+        return "/v1/chat/completions"
+    return p
+
+
+def apply(port, port_ai, env, dry, no_arm, staging=True, models=False):
     files = snapshots()
     todo, skipped = [], []
     for p in files:
@@ -103,6 +124,22 @@ def apply(port, port_ai, env, dry, no_arm):
         if env and d.get("networkEnvironment") != env:
             changed["networkEnvironment"] = (d.get("networkEnvironment"), env)
             d["networkEnvironment"] = env
+        # 备用出口也要改：应用在某些网络环境会切到 stagingEndpoint，
+        # 留着公网值等于留了一条绕过 relay 的直连路径。
+        if staging and d.get("stagingEndpoint") and d.get("stagingEndpoint") != local:
+            changed["stagingEndpoint"] = (d.get("stagingEndpoint"), local)
+            d["stagingEndpoint"] = local
+        # 少数模型自带 url（直连某个 OpenAI 兼容服务），不跟 endpoint 走，单独改。
+        if models:
+            n = 0
+            for m in d.get("models") or []:
+                u = m.get("url")
+                if not isinstance(u, str) or not u.startswith("http") or is_local_host(u):
+                    continue
+                m["url"] = local + chat_path(u)
+                n += 1
+            if n:
+                changed["models[].url"] = n
         todo.append((p, d, changed))
     print("snapshots: %d  (will edit %d, skip %d)" %
           (len(files), sum(1 for t in todo if t[2]), len(skipped)))
@@ -151,18 +188,22 @@ def restore():
 
 def verify():
     files = snapshots()
-    lok = 0
+    lok = sok = 0
     for p in files:
         try:
             d = load(p)
         except Exception:
             continue
         ok = is_local(d.get("endpoint"))
+        st = d.get("stagingEndpoint")
+        s_ok = (not st) or is_local(st)
         lok += 1 if ok else 0
-        print("  %-6s %s  endpoint=%s" % ("LOCAL" if ok else "UPSTREAM",
-                                          os.path.relpath(p, HOME), d.get("endpoint")))
-    print("\nlocal endpoint: %d/%d" % (lok, len(files)))
-    return 0 if lok == len(files) else 1
+        sok += 1 if s_ok else 0
+        print("  %-6s %-6s %s  endpoint=%s staging=%s" %
+              ("LOCAL" if ok else "UPSTREAM", "LOCAL" if s_ok else "UPSTREAM",
+               os.path.relpath(p, HOME), d.get("endpoint"), st))
+    print("\nlocal endpoint: %d/%d   staging: %d/%d" % (lok, len(files), sok, len(files)))
+    return 0 if (lok == len(files) and sok == len(files)) else 1
 
 
 def main():
@@ -176,12 +217,17 @@ def main():
     ap.add_argument("--restore", action="store_true")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--no-arm", action="store_true")
+    ap.add_argument("--no-staging", action="store_true",
+                    help="不改 stagingEndpoint（默认一起改，堵住绕过 relay 的备用出口）")
+    ap.add_argument("--models", action="store_true",
+                    help="连 models[].url 一起改（自建/第三方直连模型）")
     a = ap.parse_args()
     if a.restore:
         return restore()
     if a.verify:
         return verify()
-    return apply(a.port, a.port_ai, a.env, a.dry_run, a.no_arm)
+    return apply(a.port, a.port_ai, a.env, a.dry_run, a.no_arm,
+                 staging=not a.no_staging, models=a.models)
 
 
 if __name__ == "__main__":

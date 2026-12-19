@@ -22,13 +22,14 @@ echo  ------------------------------------------------
 echo  cn  127.0.0.1:8787  ->  %CN%
 echo  ai  127.0.0.1:8788  ->  %AI%
 echo.
-echo  Strategy chain: plain -> prefill -> toolforce -> retry
+echo  Strategy chain: contract+plain -> prefill -> toolforce -> retry
+echo  Refusal is judged before any byte reaches the client, so retries are invisible.
 echo  Close these two windows to stop the relay.
 echo.
 
-start "wb-relay-cn" /min "%PY%" "%ST%\relay_refusal_repair.py" --listen 8787 --upstream %CN%
+start "wb-relay-cn" /min "%PY%" "%ST%\relay_refusal_repair.py" --listen 8787 --upstream %CN% --max-steps 4
 timeout /t 1 >nul
-start "wb-relay-ai" /min "%PY%" "%ST%\relay_refusal_repair.py" --listen 8788 --upstream %AI%
+start "wb-relay-ai" /min "%PY%" "%ST%\relay_refusal_repair.py" --listen 8788 --upstream %AI% --max-steps 4
 timeout /t 2 >nul
 
 echo  health check:
