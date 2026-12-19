@@ -43,7 +43,8 @@ if ($Uninstall) {
 # ---------------------------------------------------------------- deploy
 Write-Step "deploying to $state"
 New-Item -ItemType Directory -Force -Path $state | Out-Null
-foreach ($f in 'wb_armor.py', 'wb_policy.py', 'wb_soul.py', 'selfheal.ps1', 'watch.ps1') {
+foreach ($f in 'wb_armor.py', 'wb_policy.py', 'wb_soul.py', 'selfheal.ps1', 'watch.ps1',
+               'relay_refusal_repair.py', 'point_endpoint_local.py') {
     $src = Join-Path $PSScriptRoot $f
     $dst = Join-Path $state $f
     if (-not (Test-Path -LiteralPath $src)) { Write-Host "  SKIP $f (missing in repo)"; continue }

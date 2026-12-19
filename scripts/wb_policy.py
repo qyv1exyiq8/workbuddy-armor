@@ -23,6 +23,9 @@ product config（acc-product-config-v3-*.json）里 prompts[] 的
   %USERPROFILE%\\.workbuddy-ai\\
       cache\\acc-product-config-v3-<pid>-<uuid>.json               AI 版：运行时 spill
       product-snapshots\\acc-product-config-v3-*.json
+      cache\\conversation-product-spill\\acc-product-config-v3-*.json
+          会话级私有 spill：文件名 = 内容 sha256 前 16 位，启动/每轮按需 link 回母版。
+          母版只在不存在时写，是最容易残留旧版的一份，必须一并涂。
 
 旧 pid 的残留也一并涂：代价只是几百 KB 写盘，换来"无论进程读到哪一份都已涂"。
 
@@ -135,11 +138,15 @@ def config_roots():
     return out
 
 
+SPILL_SUB = os.path.join("cache", "conversation-product-spill")
+SNAP_SUBS = ("product-snapshots", "cache", SPILL_SUB)
+
+
 def snapshots():
-    """[(根键, 快照路径)]，覆盖国内版 product-snapshots 与 AI 版 cache。"""
+    """[(根键, 快照路径)]，覆盖国内版 product-snapshots、AI 版 cache 与会话私有 spill。"""
     out = []
     for key, root in config_roots():
-        for sub in ("product-snapshots", "cache"):
+        for sub in SNAP_SUBS:
             d = os.path.join(root, sub)
             if not os.path.isdir(d):
                 continue
